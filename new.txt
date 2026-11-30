@@ -1,0 +1,1 @@
+irm https://raw.githubusercontent.com/wez-ux/piro-scolaris-installateur/main/installer.ps1 | iex

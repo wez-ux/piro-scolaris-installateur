@@ -24,6 +24,17 @@ function Get-Param($nom, $defaut) {
     if ([string]::IsNullOrWhiteSpace($v)) { return $defaut } else { return $v }
 }
 
+# Journal complet de l'installation (utile pour le depannage)
+$Journal = Get-Param 'PIRO_LOG' (Join-Path $env:TEMP 'piro-scolaris-installation.log')
+try { Start-Transcript -Path $Journal -Force | Out-Null } catch {}
+trap {
+    Write-Host ""; Write-Host "ERREUR inattendue : $_" -ForegroundColor Red
+    Write-Host "Ligne $($_.InvocationInfo.ScriptLineNumber) : $($_.InvocationInfo.Line.Trim())"
+    try { Stop-Transcript | Out-Null } catch {}
+    if (-not $env:PIRO_DEPUIS_BAT) { Read-Host "Appuyez sur Entree pour fermer" }
+    exit 1
+}
+
 $Repo     = Get-Param 'SMS_REPO'    'https://github.com/wez-ux/SMS-LYCCE-BLITTA.git'
 $Branche  = Get-Param 'SMS_BRANCHE' 'main'
 $Dossier  = Get-Param 'SMS_DOSSIER' (Join-Path $env:USERPROFILE 'PiroScolaris')
@@ -36,9 +47,12 @@ $Sauvegardes = Join-Path $Dossier 'sauvegardes'
 function Etape($t)   { Write-Host ""; Write-Host "==> $t" -ForegroundColor Green }
 function Info($t)    { Write-Host "    $t" }
 function Alerte($t)  { Write-Host "    $t" -ForegroundColor Yellow }
+$DepuisBat = [bool]$env:PIRO_DEPUIS_BAT
 function Echec($t)   {
     Write-Host ""; Write-Host "ERREUR : $t" -ForegroundColor Red
-    Read-Host "Appuyez sur Entree pour fermer"; exit 1
+    try { Stop-Transcript | Out-Null } catch {}
+    if (-not $DepuisBat) { Read-Host "Appuyez sur Entree pour fermer" }
+    exit 1
 }
 function Demander($question, $defaut = '') {
     if ($defaut) { $r = Read-Host "$question [$defaut]" } else { $r = Read-Host $question }
@@ -344,3 +358,6 @@ if (-not $Lancer) { $Lancer = Demander "Demarrer le serveur maintenant ? (o/n)" 
 if ($Lancer -match '^(o|oui|y|yes)$') {
     Start-Process (Join-Path $Dossier 'lancer.bat') -WorkingDirectory $Dossier
 }
+
+try { Stop-Transcript | Out-Null } catch {}
+if ($DepuisBat) { exit 0 }
