@@ -46,6 +46,15 @@ curl -fsSL https://raw.githubusercontent.com/wez-ux/piro-scolaris-installateur/m
 
 Relancer l'installateur sert aussi de **mise à jour**. Il fait une sauvegarde automatique avant, et les données sont conservées.
 
+## Suivi des installations
+
+Chaque installation, mise à jour (réussie ou en échec) et chaque démarrage, au plus une fois par jour, est :
+
+- **noté sur le PC** dans `donnees/journal.txt`, consultable aussi dans l'application (menu **Configuration → Historique**) ;
+- **envoyé au tableau de bord web de l'auteur** quand internet est disponible : établissement, nom du PC, utilisateur, version, résultat. Aucune donnée d'élève n'est envoyée.
+
+Le tableau de bord est une application séparée (dépôt `piro-scolaris-suivi`, déployée sur Vercel). Son README explique le déploiement et l'URL à mettre dans `installer.ps1` et `install.sh` (`TelemetrieUrl` / `TELEMETRIE_URL`).
+
 ## Organisation des fichiers
 
 ```
@@ -54,7 +63,8 @@ PiroScolaris/
 │   └── .env        réglages générés : clé secrète, dossier des données…
 ├── donnees/        LES DONNÉES DE L'ÉTABLISSEMENT
 │   ├── db.sqlite3  base de données
-│   └── media/      photos, logos, QR codes
+│   ├── media/      photos, logos, QR codes
+│   └── journal.txt historique des installations / mises à jour
 ├── sauvegardes/    sauvegardes .zip (les 20 dernières sont gardées)
 ├── lancer.(bat|sh)
 ├── sauvegarder.(bat|sh)

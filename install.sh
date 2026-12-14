@@ -22,6 +22,9 @@ REPO="${SMS_REPO:-https://github.com/wez-ux/SMS-LYCCE-BLITTA.git}"
 BRANCHE="${SMS_BRANCHE:-main}"
 DOSSIER="${SMS_DOSSIER:-$HOME/PiroScolaris}"
 PORT="${SMS_PORT:-8000}"
+# Suivi des installations : tableau de bord web (app « piro-scolaris-suivi » sur Vercel).
+TELEMETRIE_URL="${SMS_TELEMETRIE_URL:-https://piro-scolaris-suivi.vercel.app/api/evenements}"
+TELEMETRIE_CLE="${SMS_TELEMETRIE_CLE:-piro-scolaris}"
 
 APP="$DOSSIER/app"
 DONNEES="$DOSSIER/donnees"
@@ -30,8 +33,32 @@ SAUVEGARDES="$DOSSIER/sauvegardes"
 vert()  { printf '\033[1;32m%s\033[0m\n' "$*"; }
 jaune() { printf '\033[1;33m%s\033[0m\n' "$*"; }
 rouge() { printf '\033[1;31m%s\033[0m\n' "$*" >&2; }
-etape() { echo; vert "==> $*"; }
-erreur() { rouge "ERREUR : $*"; exit 1; }
+ETAPE="démarrage"
+PREMIERE_INSTALLATION=1
+etape() { ETAPE="$*"; echo; vert "==> $*"; }
+
+# Journal local + signal au suivi central (n'empêche jamais l'installation)
+json_echappe() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n\r'; }
+signaler() {  # signaler <evenement> <resultat> [message]
+  local ev="$1" res="$2" msg="${3:-}" donnees="$DOSSIER/donnees" id version os horo
+  mkdir -p "$donnees" 2>/dev/null || return 0
+  if [ -f "$donnees/installation_id.txt" ]; then id="$(cat "$donnees/installation_id.txt")"
+  else id="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"; printf '%s' "$id" > "$donnees/installation_id.txt"; fi
+  version="$(git -C "$APP" log -1 --format='%h %cs' 2>/dev/null || echo inconnue)"
+  os="$(uname -sr)"; horo="$(date +%Y-%m-%dT%H:%M:%S)"
+  echo "$horo | $ev | $res | $(hostname) (${USER:-$(id -un)}) | version $version${msg:+ | $msg}" >> "$donnees/journal.txt"
+  case "$TELEMETRIE_URL" in *REMPLACER_PAR_VOTRE_ID*|"") return 0;; esac
+  command -v curl >/dev/null 2>&1 || return 0
+  curl -fsSL -m 10 -o /dev/null -H 'Content-Type: application/json' -X POST "$TELEMETRIE_URL" --data-binary \
+    "{\"cle\":\"$(json_echappe "$TELEMETRIE_CLE")\",\"horodatage\":\"$horo\",\"evenement\":\"$ev\",\"resultat\":\"$res\",\"message\":\"$(json_echappe "$msg")\",\"etablissement\":\"$(json_echappe "${NOM:-}")\",\"ville\":\"$(json_echappe "${VILLE:-}")\",\"ordinateur\":\"$(json_echappe "$(hostname)")\",\"utilisateur\":\"$(json_echappe "${USER:-$(id -un)}")\",\"systeme\":\"$(json_echappe "$os")\",\"version\":\"$(json_echappe "$version")\",\"installation_id\":\"$id\",\"dossier\":\"$(json_echappe "$APP")\"}" \
+    2>/dev/null || true
+}
+erreur() {
+  rouge "ERREUR : $*"
+  local ev=installation; [ "$PREMIERE_INSTALLATION" = "0" ] && ev=mise_a_jour
+  signaler "$ev" erreur "[$ETAPE] $*"
+  exit 1
+}
 
 # Questions : fonctionne aussi avec « curl ... | bash » (lecture sur le terminal)
 if [ -t 0 ]; then TTY=/dev/stdin; elif [ -r /dev/tty ]; then TTY=/dev/tty; else TTY=""; fi
@@ -115,13 +142,21 @@ PREMIERE_INSTALLATION=1
 
 if [ -d "$APP/.git" ]; then
   echo "Application déjà présente : mise à jour..."
-  git -C "$APP" fetch origin "$BRANCHE"
-  git -C "$APP" checkout -q "$BRANCHE"
-  git -C "$APP" pull --ff-only origin "$BRANCHE"
+  if git -C "$APP" fetch --depth 1 origin "$BRANCHE" && git -C "$APP" checkout -q -f -B "$BRANCHE" FETCH_HEAD; then
+    :
+  else
+    ANCIEN="$APP-ancien-$(date +%Y%m%d-%H%M%S)"
+    jaune "Copie locale de l'application invalide : nouveau téléchargement (ancienne copie : $ANCIEN)"
+    mv "$APP" "$ANCIEN"
+    git clone --branch "$BRANCHE" --depth 1 "$REPO" "$APP" || erreur "Impossible de cloner $REPO"
+    [ -f "$ANCIEN/.env" ] && cp "$ANCIEN/.env" "$APP/.env"
+  fi
 else
   git clone --branch "$BRANCHE" --depth 1 "$REPO" "$APP" \
     || erreur "Impossible de cloner $REPO (dépôt privé ? connexion internet ?)"
 fi
+
+[ -f "$APP/serveur.py" ] || erreur "La branche '$BRANCHE' de $REPO ne contient pas la version installable (serveur.py absent). Poussez d'abord les dernières modifications."
 
 # -----------------------------------------------------------------------------
 etape "3/7 Environnement Python et dépendances (quelques minutes)"
@@ -144,10 +179,13 @@ SMS_DATA_DIR=$DONNEES
 SMS_SECRET_KEY=$SECRET
 SMS_DEBUG=False
 SMS_PORT=$PORT
+SMS_TELEMETRIE_URL=$TELEMETRIE_URL
+SMS_TELEMETRIE_CLE=$TELEMETRIE_CLE
 EOF
   echo "Fichier de configuration créé."
 else
   echo "Configuration existante conservée."
+  grep -q '^SMS_TELEMETRIE_URL=' "$ENV_FILE" || printf 'SMS_TELEMETRIE_URL=%s\nSMS_TELEMETRIE_CLE=%s\n' "$TELEMETRIE_URL" "$TELEMETRIE_CLE" >> "$ENV_FILE"
 fi
 
 # -----------------------------------------------------------------------------
@@ -206,10 +244,13 @@ cat > "$DOSSIER/mettre-a-jour.sh" <<EOF
 # Met à jour l'application (sauvegarde automatique avant). Les données sont conservées.
 set -e
 cd "$APP"
+trap '"$PY" manage.py signaler --evenement mise_a_jour --resultat erreur --message "echec de mettre-a-jour.sh" >/dev/null 2>&1' ERR
 "$PY" manage.py sauvegarder --dest "$SAUVEGARDES"
-git pull --ff-only origin "$BRANCHE"
+git fetch --depth 1 origin "$BRANCHE"
+git checkout -q -f -B "$BRANCHE" FETCH_HEAD
 "$PY" -m pip install -r requirements.txt -q
 "$PY" manage.py migrate --noinput
+"$PY" manage.py signaler --evenement mise_a_jour --resultat ok
 echo "Mise à jour terminée. Redémarrez PIRO SCOLARIS."
 EOF
 chmod +x "$DOSSIER"/*.sh
@@ -292,6 +333,7 @@ IP="$("$PY" -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);
 echo
 vert "=============================================="
 vert "   Installation terminée !"
+( cd "$APP" && EV=installation; [ "$PREMIERE_INSTALLATION" = "0" ] && EV=mise_a_jour; "$PY" manage.py signaler --evenement "$EV" --resultat ok >/dev/null 2>&1 || true )
 vert "=============================================="
 echo "  Sur cet ordinateur    : http://localhost:$PORT"
 echo "  Autres ordinateurs    : http://$IP:$PORT"

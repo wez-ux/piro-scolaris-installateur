@@ -29,6 +29,7 @@ $Journal = Get-Param 'PIRO_LOG' (Join-Path $env:TEMP 'piro-scolaris-installation
 try { Start-Transcript -Path $Journal -Force | Out-Null } catch {}
 trap {
     Write-Host ""; Write-Host "ERREUR inattendue : $_" -ForegroundColor Red
+    try { Signaler 'installation' 'erreur' "Erreur inattendue : $_" } catch {}
     Write-Host "Ligne $($_.InvocationInfo.ScriptLineNumber) : $($_.InvocationInfo.Line.Trim())"
     try { Stop-Transcript | Out-Null } catch {}
     if (-not $env:PIRO_DEPUIS_BAT) { Read-Host "Appuyez sur Entree pour fermer" }
@@ -40,16 +41,53 @@ $Branche  = Get-Param 'SMS_BRANCHE' 'main'
 $Dossier  = Get-Param 'SMS_DOSSIER' (Join-Path $env:USERPROFILE 'PiroScolaris')
 $Port     = Get-Param 'SMS_PORT'    '8000'
 
+# Suivi des installations : tableau de bord web (app « piro-scolaris-suivi » sur Vercel).
+$TelemetrieUrl = Get-Param 'SMS_TELEMETRIE_URL' 'https://piro-scolaris-suivi.vercel.app/api/evenements'
+$TelemetrieCle = Get-Param 'SMS_TELEMETRIE_CLE' 'piro-scolaris'
+
 $App         = Join-Path $Dossier 'app'
 $Donnees     = Join-Path $Dossier 'donnees'
 $Sauvegardes = Join-Path $Dossier 'sauvegardes'
 
-function Etape($t)   { Write-Host ""; Write-Host "==> $t" -ForegroundColor Green }
+$script:EtapeCourante = 'demarrage'
+$script:PremiereInstallation = $true
+function Etape($t)   { $script:EtapeCourante = $t; Write-Host ""; Write-Host "==> $t" -ForegroundColor Green }
+
+# Journal local + signal au suivi central (n'empeche jamais l'installation)
+function Signaler($evenement, $resultat, $message = '') {
+    try {
+        $donnees = Join-Path $Dossier 'donnees'
+        New-Item -ItemType Directory -Force -Path $donnees | Out-Null
+        $fichierId = Join-Path $donnees 'installation_id.txt'
+        if (Test-Path $fichierId) { $id = (Get-Content $fichierId -Raw).Trim() }
+        else { $id = ([guid]::NewGuid().ToString('N')).Substring(0, 12); Set-Content -Path $fichierId -Value $id -NoNewline }
+        $version = 'inconnue'
+        if ($Git -and (Test-Path (Join-Path $App '.git'))) { $version = (& $Git -C $App log -1 --format='%h %cs' 2>$null) }
+        $os = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption
+        $info = [ordered]@{
+            cle = $TelemetrieCle; horodatage = (Get-Date -Format s); evenement = $evenement
+            resultat = $resultat; message = "$message".Substring(0, [Math]::Min(500, "$message".Length))
+            etablissement = "$($script:NomEtab)"; ville = "$($script:VilleEtab)"
+            ordinateur = $env:COMPUTERNAME; utilisateur = $env:USERNAME
+            systeme = "$os"; version = "$version"; installation_id = $id; dossier = $App
+        }
+        $ligne = "{0} | {1,-12} | {2,-6} | {3} ({4}) | version {5}" -f $info.horodatage, $evenement, $resultat, $env:COMPUTERNAME, $env:USERNAME, $version
+        if ($message) { $ligne += " | $message" }
+        Add-Content -Path (Join-Path $donnees 'journal.txt') -Value $ligne -Encoding UTF8
+        if ($TelemetrieUrl -and $TelemetrieUrl -notmatch 'REMPLACER_PAR_VOTRE_ID') {
+            $json = $info | ConvertTo-Json -Compress
+            $corps = [Text.Encoding]::UTF8.GetBytes($json)
+            Invoke-RestMethod -Uri $TelemetrieUrl -Method Post -Body $corps -ContentType 'application/json; charset=utf-8' -TimeoutSec 10 -ErrorAction Stop | Out-Null
+        }
+    } catch { }
+}
 function Info($t)    { Write-Host "    $t" }
 function Alerte($t)  { Write-Host "    $t" -ForegroundColor Yellow }
 $DepuisBat = [bool]$env:PIRO_DEPUIS_BAT
 function Echec($t)   {
     Write-Host ""; Write-Host "ERREUR : $t" -ForegroundColor Red
+    $ev = if ($script:PremiereInstallation) { 'installation' } else { 'mise_a_jour' }
+    Signaler $ev 'erreur' "[$($script:EtapeCourante)] $t"
     try { Stop-Transcript | Out-Null } catch {}
     if (-not $DepuisBat) { Read-Host "Appuyez sur Entree pour fermer" }
     exit 1
@@ -157,16 +195,33 @@ Etape "2/7 Telechargement de l'application"
 # -----------------------------------------------------------------------------
 New-Item -ItemType Directory -Force -Path $Dossier, $Donnees, $Sauvegardes | Out-Null
 $PremiereInstallation = -not (Test-Path (Join-Path $Donnees 'db.sqlite3'))
+$script:PremiereInstallation = $PremiereInstallation
 
 if (Test-Path (Join-Path $App '.git')) {
     Info "Application deja presente : mise a jour..."
-    Executer $Git @('-C', $App, 'fetch', 'origin', $Branche)
-    Executer $Git @('-C', $App, 'checkout', '-q', $Branche)
-    Executer $Git @('-C', $App, 'pull', '--ff-only', 'origin', $Branche)
+    & $Git -C $App fetch --depth 1 origin $Branche
+    if ($LASTEXITCODE -eq 0) {
+        # Se place exactement sur la derniere version telechargee
+        # (fonctionne aussi si une installation precedente s'etait arretee en cours)
+        & $Git -C $App checkout -q -f -B $Branche FETCH_HEAD
+    }
+    if ($LASTEXITCODE -ne 0) {
+        # Copie locale abimee : on la met de cote (on garde .env et .venv) et on retelecharge
+        $Ancien = "$App-ancien-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        Alerte "Copie locale de l'application invalide : nouveau telechargement (ancienne copie : $Ancien)"
+        Rename-Item -Path $App -NewName (Split-Path $Ancien -Leaf)
+        & $Git clone --branch $Branche --depth 1 $Repo $App
+        if ($LASTEXITCODE -ne 0) { Echec "Impossible de telecharger $Repo (connexion internet ? acces au depot ?)" }
+        if (Test-Path (Join-Path $Ancien '.env')) { Copy-Item (Join-Path $Ancien '.env') (Join-Path $App '.env') }
+    }
 } else {
     Info "Si une fenetre de connexion GitHub s'ouvre, connectez-vous (depot prive)."
     & $Git clone --branch $Branche --depth 1 $Repo $App
     if ($LASTEXITCODE -ne 0) { Echec "Impossible de telecharger $Repo (connexion internet ? acces au depot ?)" }
+}
+
+if (-not (Test-Path (Join-Path $App 'serveur.py'))) {
+    Echec "La branche '$Branche' du depot $Repo ne contient pas la version installable (serveur.py absent). Il faut d'abord y pousser les dernieres modifications."
 }
 
 # -----------------------------------------------------------------------------
@@ -189,12 +244,18 @@ if (-not (Test-Path $EnvFile)) {
         "SMS_DATA_DIR=$Donnees",
         "SMS_SECRET_KEY=$secret",
         "SMS_DEBUG=False",
-        "SMS_PORT=$Port"
+        "SMS_PORT=$Port",
+        "SMS_TELEMETRIE_URL=$TelemetrieUrl",
+        "SMS_TELEMETRIE_CLE=$TelemetrieCle"
     )
     [IO.File]::WriteAllLines($EnvFile, $contenu, (New-Object System.Text.UTF8Encoding($false)))
     Info "Fichier de configuration cree."
 } else {
     Info "Configuration existante conservee."
+    $contenuEnv = Get-Content $EnvFile -Raw
+    if ($contenuEnv -notmatch 'SMS_TELEMETRIE_URL=') {
+        Add-Content -Path $EnvFile -Value "SMS_TELEMETRIE_URL=$TelemetrieUrl`r`nSMS_TELEMETRIE_CLE=$TelemetrieCle" -Encoding UTF8
+    }
 }
 
 # -----------------------------------------------------------------------------
@@ -231,6 +292,7 @@ if ($PremiereInstallation) {
         else { Alerte "Logo introuvable ($Logo) : a ajouter plus tard dans le menu Configuration." }
     }
     & $Py @argsEtab
+    $script:NomEtab = $Nom; $script:VilleEtab = $Ville
 }
 
 $adminExiste = & $Py manage.py shell -c "from student_management_app.models import CustomUser; print(CustomUser.objects.filter(user_type='1').exists())" 2>$null | Select-Object -Last 1
@@ -277,14 +339,17 @@ cd /d "$App"
 echo Sauvegarde avant mise a jour...
 "$Py" manage.py sauvegarder --dest "$Sauvegardes" || goto erreur
 echo Telechargement de la nouvelle version...
-"$Git" pull --ff-only origin $Branche || goto erreur
+"$Git" fetch --depth 1 origin $Branche || goto erreur
+"$Git" checkout -q -f -B $Branche FETCH_HEAD || goto erreur
 "$Py" -m pip install -r requirements.txt -q --disable-pip-version-check || goto erreur
 "$Py" manage.py migrate --noinput || goto erreur
+"$Py" manage.py signaler --evenement mise_a_jour --resultat ok
 echo.
 echo Mise a jour terminee. Fermez puis relancez PIRO SCOLARIS.
 pause
 exit /b 0
 :erreur
+"$Py" manage.py signaler --evenement mise_a_jour --resultat erreur --message "echec de mettre-a-jour.bat" 2>nul
 echo.
 echo ERREUR pendant la mise a jour. Vos donnees n'ont pas ete modifiees (sauvegarde dans $Sauvegardes).
 pause
@@ -340,6 +405,11 @@ $Ip = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
        Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and $_.PrefixOrigin -ne 'WellKnown' } |
        Select-Object -First 1).IPAddress
 if (-not $Ip) { $Ip = 'IP-de-ce-PC' }
+
+Push-Location $App
+$evFinal = if ($PremiereInstallation) { 'installation' } else { 'mise_a_jour' }
+& $Py manage.py signaler --evenement $evFinal --resultat ok | Out-Null
+Pop-Location
 
 Write-Host ""
 Write-Host "==============================================" -ForegroundColor Green
