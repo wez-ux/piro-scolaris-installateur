@@ -114,6 +114,10 @@ Info "Dossier d'installation : $Dossier"
 Etape "1/7 Verification de Git et Python 3.12"
 # -----------------------------------------------------------------------------
 $AWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
+# Windows 32 bits : il faut Python 32 bits (un Python 64 bits y provoque
+# « L'executable specifie n'est pas une application valide pour cette plateforme »)
+$Est64Bits = [Environment]::Is64BitOperatingSystem
+if ($Est64Bits) { Info "Windows 64 bits" } else { Alerte "Windows 32 bits detecte : installation adaptee (Python 32 bits, graphiques simplifies)" }
 
 function Trouver-Git {
     $c = Get-Command git -ErrorAction SilentlyContinue
@@ -132,7 +136,8 @@ if (-not $Git) {
     } else {
         try {
         $rel = Invoke-RestMethod 'https://api.github.com/repos/git-for-windows/git/releases/latest' -UseBasicParsing -ErrorAction Stop
-        $asset = $rel.assets | Where-Object { $_.name -match '^Git-.*-64-bit\.exe$' } | Select-Object -First 1
+        $motif = if ($Est64Bits) { '^Git-.*-64-bit\.exe$' } else { '^Git-.*-32-bit\.exe$' }
+        $asset = $rel.assets | Where-Object { $_.name -match $motif } | Select-Object -First 1
         if (-not $asset) { Echec "Impossible de trouver l'installateur de Git. Installez-le depuis https://git-scm.com puis relancez." }
         $exe = Join-Path $env:TEMP $asset.name
         Invoke-WebRequest $asset.browser_download_url -OutFile $exe -UseBasicParsing -ErrorAction Stop
@@ -145,20 +150,40 @@ if (-not $Git) {
 }
 Info "Git : $Git"
 
+function Python-Valide($chemin) {
+    # Verifie que ce python.exe demarre vraiment sur ce PC (bonne architecture, version >= 3.10)
+    if (-not $chemin -or -not (Test-Path $chemin)) { return $false }
+    try {
+        $sortie = & $chemin -c "import sys; print(1 if sys.version_info[:2] >= (3, 10) else 0)" 2>$null
+        return ($LASTEXITCODE -eq 0 -and "$sortie".Trim() -eq '1')
+    } catch { return $false }
+}
+
 function Trouver-Python {
-    # Python 3.12 : toutes les dependances (Pillow, numpy...) y ont des paquets precompiles
+    # Python 3.12 : toutes les dependances y ont des paquets precompiles
     $candidats = @(
         "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python312-32\python.exe",
         "$env:ProgramFiles\Python312\python.exe",
+        "${env:ProgramFiles(x86)}\Python312-32\python.exe",
+        "$env:ProgramFiles\Python312-32\python.exe",
         "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python311-32\python.exe",
         "$env:ProgramFiles\Python311\python.exe"
     )
-    foreach ($p in $candidats) { if (Test-Path $p) { return $p } }
+    foreach ($p in $candidats) {
+        if (Test-Path $p) {
+            if (Python-Valide $p) { return $p }
+            Alerte "Python ignore (ne fonctionne pas sur ce PC) : $p"
+        }
+    }
     $py = Get-Command py -ErrorAction SilentlyContinue
     if ($py) {
         foreach ($v in @('3.12', '3.11', '3.10')) {
-            $chemin = & py "-$v" -c "import sys; print(sys.executable)" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $chemin) { return $chemin.Trim() }
+            try {
+                $chemin = & py "-$v" -c "import sys; print(sys.executable)" 2>$null
+                if ($LASTEXITCODE -eq 0 -and $chemin -and (Python-Valide $chemin.Trim())) { return $chemin.Trim() }
+            } catch { }
         }
     }
     return $null
@@ -168,16 +193,18 @@ $Python = Trouver-Python
 if (-not $Python) {
     Alerte "Python 3.12 n'est pas installe : installation (patientez)..."
     if ($AWinget) {
-        winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Host
+        $archi = if ($Est64Bits) { 'x64' } else { 'x86' }
+        winget install -e --id Python.Python.3.12 --architecture $archi --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Host
     }
     Actualiser-Path
     $Python = Trouver-Python
     if (-not $Python) {
-        $exe = Join-Path $env:TEMP 'python-3.12-amd64.exe'
+        $exe = Join-Path $env:TEMP 'python-3.12-installateur.exe'
         $ok = $false
         foreach ($version in @('3.12.10', '3.12.8')) {
             try {
-                Invoke-WebRequest "https://www.python.org/ftp/python/$version/python-$version-amd64.exe" -OutFile $exe -UseBasicParsing -ErrorAction Stop
+                $suffixe = if ($Est64Bits) { '-amd64' } else { '' }   # python-3.12.x.exe = 32 bits
+                Invoke-WebRequest "https://www.python.org/ftp/python/$version/python-$version$suffixe.exe" -OutFile $exe -UseBasicParsing -ErrorAction Stop
                 $ok = $true; break
             } catch { }
         }
@@ -230,7 +257,15 @@ Etape "3/7 Environnement Python et dependances (quelques minutes)"
 $Py = Join-Path $App '.venv\Scripts\python.exe'
 if (-not (Test-Path $Py)) { Executer $Python @('-m', 'venv', (Join-Path $App '.venv')) }
 Executer $Py @('-m', 'pip', 'install', '--upgrade', 'pip', '-q', '--disable-pip-version-check')
-Executer $Py @('-m', 'pip', 'install', '-r', (Join-Path $App 'requirements.txt'), '-q', '--disable-pip-version-check')
+# matplotlib n'est pas distribue pour Windows 32 bits : l'application utilise alors
+# des graphiques simplifies. On installe tout le reste.
+$Requirements = Join-Path $App 'requirements.txt'
+if (-not $Est64Bits) {
+    $Requirements = Join-Path $Dossier 'requirements-32bits.txt'
+    $lignes = Get-Content (Join-Path $App 'requirements.txt') | Where-Object { $_ -notmatch '^\s*matplotlib' }
+    [IO.File]::WriteAllLines($Requirements, $lignes, (New-Object System.Text.UTF8Encoding($false)))
+}
+Executer $Py @('-m', 'pip', 'install', '-r', $Requirements, '-q', '--disable-pip-version-check')
 Executer $Py @('-m', 'pip', 'install', 'waitress>=3.0', '-q', '--disable-pip-version-check')
 
 # -----------------------------------------------------------------------------
@@ -332,6 +367,12 @@ if not "%1"=="nopause" pause
 "@
 [IO.File]::WriteAllText((Join-Path $Dossier 'sauvegarder.bat'), ($sauver -replace "`r?`n", "`r`n"), $Ascii)
 
+# En 32 bits, la mise a jour regenere la liste des dependances sans matplotlib
+if ($Est64Bits) {
+    $LigneFiltre = 'rem Windows 64 bits : dependances completes'
+} else {
+    $LigneFiltre = '"' + $Py + '" -c "import re;src=open(''requirements.txt'',encoding=''utf-8'').read().splitlines();open(r''' + $Requirements + ''',''w'',encoding=''utf-8'').write(chr(10).join(l for l in src if not re.match(r''\s*matplotlib'',l)))" || goto erreur'
+}
 $maj = @"
 @echo off
 title PIRO SCOLARIS - mise a jour
@@ -341,7 +382,8 @@ echo Sauvegarde avant mise a jour...
 echo Telechargement de la nouvelle version...
 "$Git" fetch --depth 1 origin $Branche || goto erreur
 "$Git" checkout -q -f -B $Branche FETCH_HEAD || goto erreur
-"$Py" -m pip install -r requirements.txt -q --disable-pip-version-check || goto erreur
+$LigneFiltre
+"$Py" -m pip install -r "$Requirements" -q --disable-pip-version-check || goto erreur
 "$Py" manage.py migrate --noinput || goto erreur
 "$Py" manage.py signaler --evenement mise_a_jour --resultat ok
 echo.
